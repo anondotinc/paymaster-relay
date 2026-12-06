@@ -46,13 +46,45 @@ test("handler construction performs no request-context crypto work", () => {
   try { assert.doesNotThrow(() => createRelayHandler()); } finally { stub.mock.restore(); }
 });
 
-test("scheduler remains unavailable without a distinct valid target and never falls back", async () => {
-  for (const target of [undefined, "", env.TARGET, env.TARGET + "/", "https://user:pass@host.invalid", "https://host.invalid?key=x", "https://host.invalid/#fragment", "https://host.invalid/%2e%2e", "https://host.invalid/../wrong", "https://host.invalid\\wrong"]) {
+test("scheduler routes do not exist without SCHEDULER_TARGET and nothing else changes", async () => {
+  const { send, calls } = fixture(url => response(undefined, url.endsWith("ohttp-configs") ? CONFIG_TYPE : RESPONSE_TYPE));
+  for (const target of [undefined, ""]) {
+    const unset = { TARGET: env.TARGET, SCHEDULER_TARGET: target };
+    const before = calls.length;
+    for (const request of [post("/scheduler/gateway"), req("/scheduler/ohttp-configs"), req("/scheduler/gateway", { method: "OPTIONS" })]) {
+      const result = await send(request, unset);
+      assert.equal(result.status, 404);
+      assert.equal(await result.text(), "not found");
+    }
+    assert.equal(calls.length, before);
+    assert.equal((await send(post("/gateway"), unset)).status, 200);
+    assert.equal(calls.at(-1).url, "https://paymaster.invalid/gateway");
+    assert.equal((await send(req("/gateway", { method: "OPTIONS" }), unset)).status, 204);
+  }
+});
+
+test("scheduler stays unavailable with an invalid or shared target and never falls back", async () => {
+  for (const target of [env.TARGET, env.TARGET + "/", "https://user:pass@host.invalid", "https://host.invalid?key=x", "https://host.invalid/#fragment", "https://host.invalid/%2e%2e", "https://host.invalid/../wrong", "https://host.invalid\\wrong"]) {
     const { send, calls } = fixture();
     for (const request of [post("/scheduler/gateway"), req("/scheduler/ohttp-configs")]) {
       assert.equal((await send(request, { TARGET: env.TARGET, SCHEDULER_TARGET: target })).status, 503);
     }
     assert.equal(calls.length, 0);
+  }
+});
+
+test("a scheduler namespace on the paymaster's host reaches exactly the backend's mounted paths", async () => {
+  // Production shape: one API host whose ingress sends /gateway to the
+  // paymaster and /scheduler/* to the backend (MountScheduler).
+  const shared = { TARGET: "https://api.invalid", SCHEDULER_TARGET: "https://api.invalid/scheduler" };
+  const { send, calls } = fixture(url => response(undefined, url.endsWith("ohttp-configs") ? CONFIG_TYPE : RESPONSE_TYPE));
+  for (const [request, target] of [
+    [req("/scheduler/ohttp-configs"), "https://api.invalid/scheduler/ohttp-configs"],
+    [post("/scheduler/gateway"), "https://api.invalid/scheduler/gateway"],
+    [post("/gateway"), "https://api.invalid/gateway"],
+  ]) {
+    assert.equal((await send(request, shared)).status, 200);
+    assert.equal(calls.at(-1).url, target);
   }
 });
 
@@ -62,19 +94,37 @@ test("forwards no caller headers and only allowlisted response headers", async (
   } }));
   const headers = { "Content-Type": REQUEST_TYPE };
   for (const header of ["Authorization", "Cookie", "Origin", "Referer", "User-Agent", "Forwarded", "X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "True-Client-IP", "Traceparent", "Baggage", "X-Anon-Client"]) headers[header] = "synthetic-identity";
-  const result = await send(post("/gateway", undefined, { headers }));
+  for (const path of ["/gateway", "/scheduler/gateway"]) {
+    const result = await send(post(path, new Uint8Array([7, 8, 9]), { headers }));
+    assert.equal(result.status, 200);
+    const call = calls.at(-1);
+    assert.deepEqual(Object.fromEntries(call.init.headers), {
+      accept: RESPONSE_TYPE, "accept-encoding": "identity", "content-type": REQUEST_TYPE,
+      "user-agent": "", "x-real-ip": "0.0.0.0",
+    });
+    assert.deepEqual([...call.init.body], [7, 8, 9]);
+    assert.equal(call.init.redirect, "manual");
+    assert.equal(call.init.credentials, "omit");
+    assert.equal(result.headers.get("Set-Cookie"), null);
+    assert.equal(result.headers.get("Location"), null);
+    assert.equal(result.headers.get("X-Identifier"), null);
+    assert.equal(result.headers.get("Cache-Control"), "no-store");
+    assert.equal(result.headers.get("Access-Control-Allow-Origin"), "*");
+  }
+});
+
+test("scheduler key configs forward no caller headers either", async () => {
+  const { send, calls } = fixture(() => response(undefined, CONFIG_TYPE, { headers: { "Set-Cookie": "tracking=id" } }));
+  const headers = {};
+  for (const header of ["Authorization", "Cookie", "Origin", "Referer", "User-Agent", "X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "True-Client-IP", "Traceparent"]) headers[header] = "synthetic-identity";
+  const result = await send(req("/scheduler/ohttp-configs", { headers }));
   assert.equal(result.status, 200);
   assert.deepEqual(Object.fromEntries(calls[0].init.headers), {
-    accept: RESPONSE_TYPE, "accept-encoding": "identity", "content-type": REQUEST_TYPE,
-    "user-agent": "", "x-real-ip": "0.0.0.0",
+    accept: CONFIG_TYPE, "accept-encoding": "identity", "user-agent": "", "x-real-ip": "0.0.0.0",
   });
-  assert.equal(calls[0].init.redirect, "manual");
-  assert.equal(calls[0].init.credentials, "omit");
+  assert.equal(calls[0].init.method, "GET");
+  assert.equal(calls[0].init.body, undefined);
   assert.equal(result.headers.get("Set-Cookie"), null);
-  assert.equal(result.headers.get("Location"), null);
-  assert.equal(result.headers.get("X-Identifier"), null);
-  assert.equal(result.headers.get("Cache-Control"), "no-store");
-  assert.equal(result.headers.get("Access-Control-Allow-Origin"), "*");
 });
 
 test("canonicalizes only protobuf public read fields", async () => {

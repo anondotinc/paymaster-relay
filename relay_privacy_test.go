@@ -65,12 +65,123 @@ func TestPrivacyPurposeRoutingAndNoActivation(t *testing.T) {
 	if privacyRequest(handler, http.MethodGet, "/scheduler/ohttp-configs", nil).Body.String() != "scheduler.test" {
 		t.Fatal("wrong cached scheduler config")
 	}
-	var disabled = New("https://paymaster.test", client)
-	if privacyRequest(disabled, http.MethodPost, "/scheduler/gateway", nil).Code != http.StatusNotFound {
-		t.Fatal("scheduler activated without target")
+	// Without a scheduler target the routes do not exist: the same 404 as an
+	// unknown path, preflights included, and no upstream dispatch.
+	var withoutTarget, _ = NewWithTargets("https://paymaster.test", "", "", client)
+	var unknown = privacyRequest(withoutTarget, http.MethodGet, "/not-a-route", nil)
+	for _, disabled := range []http.Handler{New("https://paymaster.test", client), withoutTarget} {
+		for _, method := range []string{http.MethodPost, http.MethodGet, http.MethodOptions} {
+			for _, routePath := range []string{"/scheduler/gateway", "/scheduler/ohttp-configs"} {
+				var response = privacyRequest(disabled, method, routePath, nil)
+				if response.Code != http.StatusNotFound || response.Body.String() != unknown.Body.String() {
+					t.Fatalf("%s %s without target: %d %q", method, routePath, response.Code, response.Body.String())
+				}
+			}
+		}
 	}
 	if len(targets) != 4 {
 		t.Fatalf("unexpected upstream dispatch count %d", len(targets))
+	}
+}
+
+// The production shape: one API host whose ingress sends /gateway to the
+// paymaster and /scheduler/* to the backend's MountScheduler gateway. The
+// relay reaches exactly the backend's mounted paths and nothing at the root.
+func TestPrivacySchedulerNamespaceOnThePaymasterHost(t *testing.T) {
+	var targets []string
+	var client = &http.Client{Transport: privacyRoundTripper(func(request *http.Request) (*http.Response, error) {
+		targets = append(targets, request.Method+" "+request.URL.String())
+		if strings.HasSuffix(request.URL.Path, "/ohttp-configs") {
+			return privacyResponse(ctConfigs, "config"), nil
+		}
+		return privacyResponse(ctRes, "sealed"), nil
+	})}
+	var handler, err = NewWithScheduler("https://api.test", "https://api.test/scheduler/", client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privacyRequest(handler, http.MethodGet, "/scheduler/ohttp-configs", nil)
+	privacyRequest(handler, http.MethodPost, "/scheduler/gateway", []byte("sealed"))
+	privacyRequest(handler, http.MethodPost, "/gateway", []byte("sealed"))
+	var want = []string{
+		"GET https://api.test/scheduler/ohttp-configs",
+		"POST https://api.test/scheduler/gateway",
+		"POST https://api.test/gateway",
+	}
+	if strings.Join(targets, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("targets %v, want %v", targets, want)
+	}
+}
+
+// The scheduler routes relay the encapsulated body and the minimal
+// server-owned protocol headers only: no client header, cookie or trace
+// context, no upstream tracking header back, and no caching of gateway
+// responses.
+func TestPrivacySchedulerForwardsOnlyTheEnvelope(t *testing.T) {
+	var allowed = map[string]bool{"Accept": true, "Accept-Encoding": true, "Content-Type": true, "User-Agent": true}
+	var gatewayCalls int
+	var client = &http.Client{Transport: privacyRoundTripper(func(request *http.Request) (*http.Response, error) {
+		assertNoClientIdentityHeaders(t, request.Header)
+		for name := range request.Header {
+			if !allowed[name] {
+				t.Errorf("%s forwarded header %s", request.URL.Path, name)
+			}
+		}
+		if request.Header.Get("Accept-Encoding") != "identity" {
+			t.Error("response compression not disabled")
+		}
+		var response *http.Response
+		if request.URL.Path == "/scheduler/ohttp-configs" {
+			if request.Method != http.MethodGet || request.Body != nil && request.Body != http.NoBody {
+				t.Errorf("config fetch carried a body or wrong method %s", request.Method)
+			}
+			response = privacyResponse(ctConfigs, "config")
+		} else {
+			gatewayCalls++
+			var body, _ = io.ReadAll(request.Body)
+			if request.Method != http.MethodPost || string(body) != "sealed-envelope" || request.Header.Get("Content-Type") != ctReq {
+				t.Errorf("gateway got %s %q %q", request.Method, body, request.Header.Get("Content-Type"))
+			}
+			response = privacyResponse(ctRes, "sealed-response")
+		}
+		response.Header.Set("Set-Cookie", "upstream-cookie=secret")
+		response.Header.Set("X-Request-ID", "trace-secret")
+		response.Header.Set("Cache-Control", "public, max-age=600")
+		return response, nil
+	})}
+	var handler, err = NewWithScheduler("https://paymaster.test", "https://scheduler.test/scheduler", client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, testCase := range []struct{ method, path, body string }{
+		{http.MethodGet, "/scheduler/ohttp-configs", ""},
+		{http.MethodPost, "/scheduler/gateway", "sealed-envelope"},
+		{http.MethodPost, "/scheduler/gateway", "sealed-envelope"},
+	} {
+		var request = httptest.NewRequest(testCase.method, testCase.path, strings.NewReader(testCase.body))
+		addClientIdentityHeaders(request)
+		for _, name := range []string{"Cookie", "Traceparent", "Baggage", "X-Request-ID"} {
+			request.Header.Set(name, "secret")
+		}
+		if testCase.method == http.MethodPost {
+			request.Header.Set("Content-Type", ctReq)
+		}
+		var response = httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s %s: %d", testCase.method, testCase.path, response.Code)
+		}
+		for _, name := range []string{"Set-Cookie", "X-Request-ID"} {
+			if response.Header().Get(name) != "" {
+				t.Errorf("%s returned upstream header %s", testCase.path, name)
+			}
+		}
+		if testCase.method == http.MethodPost && (response.Header().Get("Cache-Control") != "no-store" || response.Body.String() != "sealed-response") {
+			t.Errorf("gateway response %q cache %q", response.Body.String(), response.Header().Get("Cache-Control"))
+		}
+	}
+	if gatewayCalls != 2 {
+		t.Fatalf("gateway response was cached: %d upstream calls", gatewayCalls)
 	}
 }
 

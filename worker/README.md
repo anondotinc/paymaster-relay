@@ -60,9 +60,14 @@ verification.
   small PPOI body caps (64 KiB request, 256 KiB response, see Limits); PPOI
   clients use their own signing-key pin.
 - `GET /scheduler/ohttp-configs` and `POST /scheduler/gateway` → the **separate**
-  scheduler gateway's `/ohttp-configs` and `/gateway` under `SCHEDULER_TARGET`.
-  Without a distinct, valid scheduler target these return `503`, never a
-  paymaster response. Scheduler clients must use their own signing-key pin.
+  scheduler gateway's `/ohttp-configs` and `/gateway` under `SCHEDULER_TARGET`
+  (production: `https://api.anon.inc/scheduler`, so the relay reaches exactly
+  the backend's `MountScheduler` paths `/scheduler/ohttp-configs` and
+  `/scheduler/gateway`). Unset: `404`, the same answer as an unknown path,
+  preflights included. Set but invalid, or equal to `TARGET`: `503`, never a
+  paymaster response. Same keyless handling as the paymaster route, with a
+  4 MiB request cap (see Limits). Scheduler clients must use their own
+  signing-key pin.
 - `GET /api/v1/paymaster/gas-quote?chainId=42161&priority=normal` and
   `GET /api/v1/paymaster/supported-tokens?chainId=42161` remain available for
   compatibility. These public reads are **not sealed**. Only `chainId` (or the
@@ -140,7 +145,7 @@ relay does not use cookies or browser credentials.
 |---|---|
 | `TARGET` | base URL of the paymaster's OHTTP gateway (e.g. `https://paymaster.internal`) |
 | `PPOI_TARGET` | optional base URL of the PPOI OHTTP gateway; `https://proxy.anon.inc/ohttp` in `wrangler.toml`. Unset disables `/ppoi/*` |
-| `SCHEDULER_TARGET` | optional, distinct base URL of the backend's scheduler OHTTP gateway; **unset by default** |
+| `SCHEDULER_TARGET` | optional base URL of the backend's scheduler OHTTP gateway, including its `/scheduler` namespace (e.g. `https://api.anon.inc/scheduler`); must differ from `TARGET`. **Unset by default**, which disables `/scheduler/*` (404) |
 
 Set `TARGET` in [`wrangler.toml`](wrangler.toml) under `[vars]`, or override it
 per-environment with `npx wrangler secret put TARGET` / the Cloudflare dashboard.
@@ -150,17 +155,16 @@ are accepted, but do not encrypt that relay-to-gateway hop. Base paths are
 supported; credentials, query strings, fragments, encoded/traversal paths, and
 duplicate slashes are rejected. The targets can never be selected by a caller.
 
-Scheduler activation is a separate release gate: provision its backend gateway
-and client signing-key pin first, then configure `SCHEDULER_TARGET`. Do not reuse
-the paymaster target or its encryption/signing keys. The checked-in Wrangler
-configuration intentionally does not activate scheduler routing.
-
-The corresponding backend `MountScheduler` helper is staged under its own
-`/scheduler` namespace. Its server call-site switch, ingress route to the
-backend (not the paymaster or shard router), production configuration, and
-client activation must ship together in a later approved backend phase. If
-using that namespace, `SCHEDULER_TARGET` ends in `/scheduler`; the relay appends
-`/gateway` or `/ohttp-configs`. Do not enable it based on the helper alone.
+Scheduler activation is a separate release gate: the backend's scheduler
+gateway and keys, the client signing-key pin, and an ingress route for
+`/scheduler/*` to the backend (not the paymaster or shard router) with a
+request body limit of at least 4 MiB come first; see the
+[operator note](../README.md#activating-the-scheduler-routes-operator-note).
+Do not reuse the paymaster target or its encryption/signing keys. The
+checked-in Wrangler configuration intentionally does not set
+`SCHEDULER_TARGET`; set it with `npx --yes wrangler@4 secret put
+SCHEDULER_TARGET`, which survives `make deploy` and stays out of
+`wrangler.toml`. The relay appends `/gateway` or `/ohttp-configs` to it.
 
 ## Local verification
 

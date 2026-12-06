@@ -13,10 +13,12 @@ import (
 )
 
 func main() {
+	// SCHEDULER_TARGET matches the Worker; OHTTP_SCHEDULER_GATEWAY_URL is the
+	// earlier name, read only when SCHEDULER_TARGET is unset.
 	var (
 		listen       = envOr("RELAY_LISTEN", ":8080")
 		gatewayURL   = os.Getenv("OHTTP_GATEWAY_URL")
-		schedulerURL = os.Getenv("OHTTP_SCHEDULER_GATEWAY_URL")
+		schedulerURL = envOr("SCHEDULER_TARGET", os.Getenv("OHTTP_SCHEDULER_GATEWAY_URL"))
 		ppoiURL      = os.Getenv("PPOI_TARGET")
 		handler      http.Handler
 		err          error

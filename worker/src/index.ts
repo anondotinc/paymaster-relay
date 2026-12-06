@@ -1,6 +1,11 @@
 export interface Env {
   TARGET: string;
-  /** Optional dedicated scheduler gateway. Never inferred from TARGET. */
+  /**
+   * Optional scheduler gateway base (`/scheduler/*` routes): the backend's
+   * scheduled-payment OHTTP gateway including its `/scheduler` namespace, e.g.
+   * https://api.anon.inc/scheduler. Unset disables the routes (404). Never
+   * inferred from TARGET; must not equal it.
+   */
   SCHEDULER_TARGET?: string;
   /**
    * Optional PPOI gateway base (`/ppoi/*` routes), e.g. https://proxy.anon.inc/ohttp.
@@ -453,7 +458,10 @@ export function createRelayHandler(options: RelayOptions = {}) {
       const gateway = path === "/gateway" || path === "/scheduler/gateway" || path === "/ppoi/gateway";
       const publicRead = path === QUOTE_PATH || path === TOKENS_PATH;
       if (!keyConfig && !gateway && !publicRead && path !== "/health") return fail(404, "not found");
-      // PPOI is opt-in: with no PPOI_TARGET the routes do not exist.
+      // Scheduler and PPOI are opt-in: with no target the routes do not exist
+      // (the same 404 as an unknown path, preflights included). A target that
+      // is set but invalid or shared still answers 503 below.
+      if (scheduler && !env.SCHEDULER_TARGET) return fail(404, "not found");
       if (ppoi && !env.PPOI_TARGET) return fail(404, "not found");
       let query: string;
       try { query = canonicalQuery(path, url); } catch (error) {

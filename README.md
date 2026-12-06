@@ -78,11 +78,25 @@ access to paymaster secrets.
   caps; see `worker/README.md`), and cacheable key configs. The target must
   not share a base with the paymaster or scheduler; the PPOI gateway holds its
   own keys, so clients pin a separate PPOI signing key.
-- `GET /scheduler/ohttp-configs` and `POST /scheduler/gateway` are available
-  **only when a separate scheduler target is configured**. They append
-  `/ohttp-configs` and `/gateway` to that target; they never fall back to the
-  paymaster. The relay holds neither service's keys. Clients must independently
-  pin the scheduler signing key, not reuse the paymaster pin.
+- `GET /scheduler/ohttp-configs` and `POST /scheduler/gateway` (the
+  scheduled-payment registration lane) are available **only when
+  `SCHEDULER_TARGET` is set**. Unset, they answer the same `404` as an unknown
+  path, preflights included, and nothing else changes. They forward to
+  `${SCHEDULER_TARGET}/ohttp-configs` and `${SCHEDULER_TARGET}/gateway`. The
+  backend mounts its scheduler gateway (`MountScheduler`) at exactly
+  `/scheduler/ohttp-configs` and `/scheduler/gateway`, so the target is the
+  backend base **including** that namespace (production:
+  `https://api.anon.inc/scheduler`). They are relayed exactly like the
+  paymaster's: the encapsulated body plus minimal server-owned protocol
+  headers, never client headers, cookies or trace context; gateway responses
+  are never cached, while the signed key config is cached per its
+  `Cache-Control`. Sealed uploads may be up to **4 MiB** (the backend's
+  `SchedulerRequestLimit`, sized for a 2 MiB serialized bundle); responses stay
+  at 1 MiB. The route has its own per-source bucket. A target equal to the
+  paymaster's, or invalid, is refused (Go: startup error; Worker: `503`); the
+  routes never fall back to the paymaster. The relay holds neither service's
+  keys. Clients must independently pin the scheduler signing key, not reuse
+  the paymaster pin.
 
 Only exact paths and declared methods are accepted, including preflights.
 Public reads require `chainId` (or the protobuf alias `chain_id`) equal to
@@ -156,7 +170,7 @@ cookies or browser credentials.
 |---|---|
 | `OHTTP_GATEWAY_URL` | **required** — base URL of the paymaster's OHTTP gateway (e.g. `https://paymaster.internal`) |
 | `PPOI_TARGET` | Optional — distinct PPOI gateway base, e.g. `https://proxy.anon.inc/ohttp`. Unset disables `/ppoi/*` (404). |
-| `OHTTP_SCHEDULER_GATEWAY_URL` | Optional — distinct scheduler gateway base, e.g. `http://backend:8080/scheduler`. Unset disables scheduler routes. |
+| `SCHEDULER_TARGET` | Optional — the backend's scheduler gateway base including its `/scheduler` namespace, e.g. `https://api.anon.inc/scheduler`. Must differ from `OHTTP_GATEWAY_URL`. Unset disables `/scheduler/*` (404). The earlier name `OHTTP_SCHEDULER_GATEWAY_URL` is still read when `SCHEDULER_TARGET` is unset. |
 | `RELAY_LISTEN` | bind address (default `:8080`) |
 
 Gateway bases are operator configuration, never request parameters. Credentials,
@@ -166,11 +180,27 @@ trusted internal hop. The caller remains responsible for deployment TLS and
 network isolation. `New(gatewayURL, client)` remains paymaster-only;
 `NewWithScheduler(gatewayURL, schedulerURL, client)` returns configuration errors.
 
-Scheduler activation requires a separately provisioned gateway, signing pin,
-and ingress route. The public API's existing root `/ohttp-configs` and `/gateway`
-point to the paymaster; they are **not** valid scheduler targets. Merely adding
-these relay routes does not activate scheduled payments or change deployment
-configuration. The proposed external namespace needs its own deployment gate.
+### Activating the scheduler routes (operator note)
+
+The relay routes are inert until `SCHEDULER_TARGET` is set; setting it is the
+last step, after:
+
+1. The backend serves its scheduler gateway (`MountScheduler`, enabled with
+   its own HPKE and signing keys, never the paymaster's), and clients ship the
+   scheduler signing-key pin.
+2. The API ingress routes `/scheduler/ohttp-configs` and `/scheduler/gateway`
+   to the backend (the root `/ohttp-configs` and `/gateway` stay the
+   paymaster's and are **not** valid scheduler targets), accepts request
+   bodies of at least 4 MiB on `/scheduler/gateway` (ingress-nginx defaults
+   to 1 MiB), and strips `CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`
+   and `True-Client-IP` before any logging, as for the paymaster.
+
+Then set the target on the deployed relay. For the production Worker, prefer
+`npx --yes wrangler@4 secret put SCHEDULER_TARGET` (from `worker/`) over a
+`[vars]` entry: a secret survives `make deploy` and keeps the value out of
+`wrangler.toml`. Verify with `GET /scheduler/ohttp-configs` (the signature
+must check against the scheduler pin) and an `OPTIONS /scheduler/gateway`
+preflight; to deactivate, delete the secret and the routes return `404`.
 
 ## Paymaster discovery
 
