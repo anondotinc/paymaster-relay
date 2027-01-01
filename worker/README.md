@@ -115,18 +115,23 @@ relay does not use cookies or browser credentials.
   Accepted sealed requests have a 40-second deadline (above the backend gateway
   ladder: handler 25 s < forwarder 28 s < gateway 30-35 s < relay 40 s); key
   configs and public reads keep 20 seconds. Both follow caller cancellation.
-  A request reserves, from its own route's caps, `2 x request cap` (sealed
-  upload only: received chunks plus the concatenated copy handed to `fetch`)
+  A request reserves `2 x upload` (sealed upload only: received chunks plus
+  the concatenated copy handed to `fetch`; the upload counts as its declared
+  `Content-Length`, which it may not exceed, or as the route's cap without one)
   plus `3 x response cap` (chunks, concatenated copy, and the Response/cache
-  clone built from it): paymaster 5 MiB, scheduler 11 MiB, PPOI 896 KiB per
-  sealed request. The budget is shared by every caller routed to the isolate,
+  clone built from it): at most paymaster 5 MiB, scheduler 11 MiB, PPOI 896 KiB
+  per sealed request, and about 3 MiB for a small scheduler request. The budget is shared by every caller routed to the isolate,
   but each route family has a ceiling so one cannot starve the others: PPOI
   may hold at most 16 MiB (18 concurrent sealed requests per isolate), PPOI
-  and scheduler together at most 22 MiB (2 scheduler requests), so at least
+  and scheduler together at most 22 MiB (7 small scheduler requests, or 2 at
+  the 4 MiB cap), so at least
   10 MiB (2 sealed paymaster requests) always stays free for the paymaster,
   which may use the whole pool (6). Slow PPOI uploads therefore cannot turn
   `/gateway` into `503 relay busy`. POI sync runs 3 concurrent batches per
   client and the mobile app fires ~8 sealed requests at startup; both fit.
+  A request gives its reservation back when it ends or its caller disconnects
+  (`enable_request_signal` in `wrangler.toml`), and at the latest 5 seconds
+  after its deadline, even if the runtime stopped it without running cleanup.
   Process-local, salted per-source buckets are kept per route: paymaster 60,
   scheduler 60, PPOI 180 and public gas reads 240 requests per minute, so PPOI
   sync cannot starve paymaster polling; this is load protection, not a global
