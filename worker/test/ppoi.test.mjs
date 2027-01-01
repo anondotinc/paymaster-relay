@@ -176,7 +176,7 @@ function slowFixture(options = {}) {
 
 test("reservation per request and the resulting per-isolate capacity", () => {
   const capacity = (bucket, gateway) => Math.floor(BUFFER_CEILINGS[bucket] / bufferReservation(bucket, gateway));
-  // Paymaster and scheduler are unchanged: 2 * request + 3 * response.
+  // Without a declared length: 2 * request cap + 3 * response cap.
   assert.equal(bufferReservation("paymaster", true), 5 * MiB);
   assert.equal(bufferReservation("scheduler", true), 11 * MiB);
   assert.equal(bufferReservation("paymaster", false), 3 * MiB);
@@ -219,6 +219,73 @@ test("concurrent sealed ppoi requests with slow upstreams are admitted up to the
   await pending(calls, capacity + 1);
   releases.at(-1)();
   assert.equal((await again).status, 200);
+});
+
+test("small scheduler requests reserve what they declare, so a wallet reading several payments is not refused", async () => {
+  const small = (ip) => sealedBody("/scheduler/gateway", new Uint8Array(3 * KiB), { "Content-Length": String(3 * KiB), "CF-Connecting-IP": ip });
+  assert.equal(bufferReservation("scheduler", true, 3 * KiB), 3 * MiB + 6 * KiB);
+  const { send, calls, releases } = slowFixture();
+  const inflight = Array.from({ length: 7 }, () => send(small("192.0.2.1")));
+  await pending(calls, 7);
+  const refused = await send(small("192.0.2.2"));
+  assert.equal(refused.status, 503);
+  assert.equal(await refused.text(), "relay busy");
+  // The paymaster's 10 MiB stays free: two requests at its full cap still fit.
+  const paymaster = [send(post("/gateway")), send(post("/gateway"))];
+  await pending(calls, 9);
+  for (const release of releases) release();
+  for (const result of await Promise.all([...inflight, ...paymaster])) assert.equal(result.status, 200);
+});
+
+test("an upload cannot hold more than it declared", async () => {
+  const { send, calls } = fixture();
+  const lying = sealedBody("/scheduler/gateway", new Uint8Array(4 * KiB), { "Content-Length": String(KiB) });
+  assert.equal((await send(lying)).status, 413);
+  for (const length of ["nonsense", String(ROUTE_LIMITS.scheduler.request + 1)]) {
+    const refused = await send(sealedBody("/scheduler/gateway", new Uint8Array(3), { "Content-Length": length }));
+    assert.ok([400, 413].includes(refused.status), `${length}: ${refused.status}`);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("a cancelled scheduler request gives its reservation back at once", async () => {
+  const { send, calls, releases } = slowFixture();
+  const callers = [new AbortController(), new AbortController()];
+  const inflight = callers.map(({ signal }) => send(req("/scheduler/gateway", {
+    method: "POST", headers: { "Content-Type": REQUEST_TYPE }, body: new Uint8Array([1]), duplex: "half", signal,
+  })));
+  await pending(calls, 2);
+  assert.equal((await send(get("/scheduler/ohttp-configs"))).status, 503);
+  for (const caller of callers) caller.abort();
+  for (const result of await Promise.all(inflight)) assert.equal(result.status, 504);
+  const next = send(post("/scheduler/gateway"));
+  await pending(calls, 3);
+  releases[2]();
+  assert.equal((await next).status, 200);
+});
+
+test("a request the runtime stopped without cleanup stops counting after its deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const { send, calls, releases } = slowFixture();
+  // pending() measures with the clock this test holds still.
+  const reached = async (count) => {
+    for (let turn = 0; calls.length < count && turn < 1_000; turn += 1) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.length, count);
+  };
+  // Real timers never reach 40 s here, so these two stand for stopped requests.
+  const stopped = [send(post("/scheduler/gateway")), send(post("/scheduler/gateway"))];
+  await reached(2);
+  t.mock.timers.tick(44_999);
+  assert.equal((await send(get("/scheduler/ohttp-configs"))).status, 503);
+  t.mock.timers.tick(1);
+  const next = [send(post("/scheduler/gateway")), send(post("/scheduler/gateway"))];
+  await reached(4);
+  // If the two do end after all, they give nothing back a second time.
+  releases[0](); releases[1]();
+  for (const result of await Promise.all(stopped)) assert.equal(result.status, 200);
+  assert.equal((await send(post("/scheduler/gateway"))).status, 503);
+  releases[2](); releases[3]();
+  for (const result of await Promise.all(next)) assert.equal(result.status, 200);
 });
 
 test("slow ppoi uploads hold their reservation, so they cannot evade the cap", async () => {

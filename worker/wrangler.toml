@@ -1,6 +1,9 @@
 name = "anon-ohttp-relay"
 main = "src/index.ts"
 compatibility_date = "2026-06-01"
+# Tells the Worker when a caller disconnects, so a cancelled request gives its
+# buffer reservation back at once. On by default only from 2026-11-17.
+compatibility_flags = ["enable_request_signal"]
 routes = [
   { pattern = "relay.anon.inc", custom_domain = true }
 ]

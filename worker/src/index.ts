@@ -69,10 +69,12 @@ export const ROUTE_LIMITS: Record<Bucket, { request: number; response: number }>
  * Response/cache.put clone built from it). Config and public reads have no
  * request body, so only the 3x response term applies.
  */
-export function bufferReservation(bucket: Bucket, gateway: boolean): number {
-  const { request, response } = ROUTE_LIMITS[bucket];
-  return (gateway ? 2 * request : 0) + 3 * response;
+export function bufferReservation(bucket: Bucket, gateway: boolean, request = ROUTE_LIMITS[bucket].request): number {
+  return (gateway ? 2 * request : 0) + 3 * ROUTE_LIMITS[bucket].response;
 }
+// A request ends at its own deadline. One still counted this long after it was
+// stopped by the runtime without running its cleanup.
+const ABANDONED_AFTER_MS = 5_000;
 // Per-bucket shares of MAX_BUFFERED_WORK, so one route family (or one source
 // parking slow uploads in it) cannot answer "relay busy" for the others. PPOI
 // may hold at most half the pool (18 sealed requests); PPOI and scheduler
@@ -185,6 +187,14 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
     signal.addEventListener("abort", abort, { once: true });
     promise.then(value => { cleanup(); resolve(value); }, error => { cleanup(); reject(error); });
   });
+}
+
+/**
+ * The most an upload may hold: its declared length, else the route's cap. The
+ * upload is then read up to this bound, so a small one need not reserve the cap.
+ */
+function uploadBound(headers: Headers, cap: number): number {
+  try { return declaredLength(headers, cap, 413) ?? cap; } catch { return cap; }
 }
 
 /** Bound the stream while reading; neither request nor response uses arrayBuffer(). */
@@ -342,9 +352,22 @@ function isolateSalt(): Uint8Array {
 export function createRelayHandler(options: RelayOptions = {}) {
   const sourceWindows = new Map<string, { started: number; count: number }>();
   const fetchUpstream = options.fetch ?? ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args));
-  let activeRequests = 0;
+  type Hold = { bucket: Bucket; bytes: number; until: number };
+  const holds = new Set<Hold>();
   let reservedBytes = 0;
   const reservedBy: Record<Bucket, number> = { paymaster: 0, scheduler: 0, ppoi: 0 };
+
+  /** Gives a reservation back, once. */
+  function release(hold: Hold): void {
+    if (!holds.delete(hold)) return;
+    reservedBytes -= hold.bytes;
+    reservedBy[hold.bucket] -= hold.bytes;
+  }
+
+  function releaseAbandoned(): void {
+    const now = Date.now();
+    for (const hold of holds) if (hold.until <= now) release(hold);
+  }
 
   /** Whether the pool, the bucket's ceiling and the paymaster floor all admit a reservation. */
   function bufferAvailable(bucket: Bucket, reservation: number): boolean {
@@ -481,19 +504,23 @@ export function createRelayHandler(options: RelayOptions = {}) {
       if (!base || (scheduler && base === paymasterBase) ||
           (ppoi && (base === paymasterBase || base === targetBase(env.SCHEDULER_TARGET)))) return fail(503, "gateway unavailable");
       const { request: requestLimit, response: responseLimit } = ROUTE_LIMITS[bucket];
-      const reservation = bufferReservation(bucket, gateway);
-      if (activeRequests >= (options.maxConcurrency ?? MAX_CONCURRENCY) ||
+      const uploadLimit = gateway ? uploadBound(req.headers, requestLimit) : 0;
+      const reservation = bufferReservation(bucket, gateway, uploadLimit);
+      const timeoutMs = options.timeoutMs ?? (gateway ? SEALED_TIMEOUT_MS : TIMEOUT_MS);
+      releaseAbandoned();
+      if (holds.size >= (options.maxConcurrency ?? MAX_CONCURRENCY) ||
           !bufferAvailable(bucket, reservation)) return fail(503, "relay busy");
 
       // Reserve before any awaits/body reads so slow uploads cannot evade the cap.
-      activeRequests += 1;
+      const hold: Hold = { bucket, bytes: reservation, until: Date.now() + timeoutMs + ABANDONED_AFTER_MS };
+      holds.add(hold);
       reservedBytes += reservation;
       reservedBy[bucket] += reservation;
       const controller = new AbortController();
       const abort = () => controller.abort(req.signal.reason);
       req.signal.addEventListener("abort", abort, { once: true });
       if (req.signal.aborted) abort();
-      const timer = setTimeout(() => controller.abort(new Error("relay timeout")), options.timeoutMs ?? (gateway ? SEALED_TIMEOUT_MS : TIMEOUT_MS));
+      const timer = setTimeout(() => controller.abort(new Error("relay timeout")), timeoutMs);
       const signal = controller.signal;
       try {
         if (!(await abortable(sourceAllowed(req, bucket), signal))) {
@@ -524,7 +551,7 @@ export function createRelayHandler(options: RelayOptions = {}) {
           let body: Uint8Array | undefined;
           if (gateway) {
             try {
-              body = await readBounded(req.body, req.headers, requestLimit, signal, 413);
+              body = await readBounded(req.body, req.headers, uploadLimit, signal, 413);
             } catch (error) {
               signal.throwIfAborted();
               return fail(error instanceof RelayFailure ? error.status : 400, "invalid request body");
@@ -557,9 +584,7 @@ export function createRelayHandler(options: RelayOptions = {}) {
       } finally {
         clearTimeout(timer);
         req.signal.removeEventListener("abort", abort);
-        activeRequests -= 1;
-        reservedBytes -= reservation;
-        reservedBy[bucket] -= reservation;
+        release(hold);
       }
     },
   };
